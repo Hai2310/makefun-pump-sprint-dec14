@@ -20,20 +20,24 @@ export interface StrategyConfig {
   minSellCount: number;
   requireDevSold: boolean;
   minBuySellRatio: number;
+  minEntryNetSol: number;
   minRealSol: number;
-  maxRealSol: number;
+  maxEntryRealSol: number;
+  maxAddRealSol: number;
   harvestRealSol: number;
   maxEntriesPerMint: number;
   minAgeSlots: number;
   maxAgeSlots: number;
   nearPeakRatio: number;
   pyramidRealBuyers: number;
+  minAddNetSol: number;
+  minAddGain: number;
   maxPosEquityFrac: number;
   maxTotalEquityFrac: number;
   stopLossFrac: number;
   trailArmFrac: number;
   trailDropFrac: number;
-  exitVelDropBuyers: number;
+  highCurveTrailDrop: number;
   maxHoldSlots: number;
   cooldownSlots: number;
   buySlippageBps: number;
@@ -53,24 +57,28 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   minSellCount: 12,
   requireDevSold: true,
   minBuySellRatio: 1.25,
+  minEntryNetSol: 1.0,
   minRealSol: 28,
-  maxRealSol: 56,
-  harvestRealSol: 70,
+  maxEntryRealSol: 36,
+  maxAddRealSol: 48,
+  harvestRealSol: 74,
   maxEntriesPerMint: 1,
   minAgeSlots: 15,
-  maxAgeSlots: 1500,
+  maxAgeSlots: 1600,
   nearPeakRatio: 0.85,
-  pyramidRealBuyers: 16,
-  maxPosEquityFrac: 0.35,
-  maxTotalEquityFrac: 0.85,
-  stopLossFrac: 0.18,
-  trailArmFrac: 0.20,
-  trailDropFrac: 0.12,
-  exitVelDropBuyers: 6,
-  maxHoldSlots: 900,
+  pyramidRealBuyers: 10,
+  minAddNetSol: -1.0,
+  minAddGain: -0.04,
+  maxPosEquityFrac: 0.60,
+  maxTotalEquityFrac: 0.96,
+  stopLossFrac: 0.22,
+  trailArmFrac: 0.45,
+  trailDropFrac: 0.22,
+  highCurveTrailDrop: 0.08,
+  maxHoldSlots: 2800,
   cooldownSlots: 150,
   buySlippageBps: 1500,
-  targetMints: 22,
+  targetMints: 23,
   probeSol: 0.011,
 };
 
@@ -96,6 +104,7 @@ interface MintTrack {
   peakRealSol: number;
   lastRealSol: number;
   lastPrice: number;
+  lastTradeSlot: number;
   lastWasBuy: boolean;
   complete: boolean;
   recent: RecentTrade[];
@@ -114,6 +123,7 @@ interface PositionTrack {
 
 const LAMPORTS = 1e9;
 const FEE_BPS = 125n;
+const RESERVE_CASH_LAMPORTS = 50_000_000n;
 
 function estimateCloseLamports(mark: Mark | undefined, tokens: bigint): bigint {
   if (!mark || tokens <= 0n) return 0n;
@@ -151,6 +161,7 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         peakRealSol: 0,
         lastRealSol: 0,
         lastPrice: 0,
+        lastTradeSlot: -1,
         lastWasBuy: false,
         complete: false,
         recent: [],
@@ -200,6 +211,7 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
           const vt = Number(ev.virtual_token_reserves);
           const sol = Number(ev.quote_amount) / LAMPORTS;
           tr.lastRealSol = rs;
+          tr.lastTradeSlot = ev.slot;
           if (rs > tr.peakRealSol) tr.peakRealSol = rs;
           if (vt > 0) tr.lastPrice = vs / vt;
           tr.lastWasBuy = ev.is_buy;
@@ -241,14 +253,23 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         }
         return false;
       };
+      const pendingBuyLamports = (mint: Pubkey): bigint => {
+        let sum = 0n;
+        for (const p of state.pending.values()) {
+          if (p.order.mint === mint && p.order.side === 'buy') {
+            sum += BigInt(p.order.quote_lamports);
+          }
+        }
+        return sum;
+      };
+
       const markByMint = new Map<Pubkey, Mark>();
       for (const mk of batch.marks ?? []) markByMint.set(mk.mint, mk);
 
-      // Compute current total equity for dynamic compounding
       let equity = state.cash;
       let totalCost = 0n;
       for (const [mint, p] of openPositions) {
-        totalCost += p.cost_lamports;
+        totalCost += p.cost_lamports + pendingBuyLamports(mint);
         equity += estimateCloseLamports(markByMint.get(mint), p.token_amount);
       }
       const maxPosLamports = BigInt(Math.floor(Number(equity) * cfg.maxPosEquityFrac));
@@ -273,16 +294,14 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
             sellSol += rt.sol;
           }
         }
-        return { rbCount: rb.size, netSol: buySol - sellSol, buySol, sellSol };
+        return { rbCount: rb.size, netSol: buySol - sellSol };
       };
 
-      // 1. Exits & Pyramids
+      // 1. Exits & Every-Batch Launchpad Accumulation
       for (const [mint, pos] of openPositions) {
-        if (orders.length >= maxOrders) break;
-        if (pos.token_amount <= 0n) continue;
+        if (orders.length >= maxOrders || pos.token_amount <= 0n) continue;
         const tr = tracks.get(mint);
-        if (!tr || tr.complete) continue;
-        if (hasPending(mint, 'sell')) continue;
+        if (!tr || tr.complete || hasPending(mint, 'sell')) continue;
 
         let pm = posMeta.get(mint);
         if (!pm) {
@@ -308,22 +327,25 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         const extGain = pm.entryPrice > 0 ? tr.lastPrice / pm.entryPrice - 1 : 0;
         const peakGain = pm.entryPrice > 0 ? pm.peakPrice / pm.entryPrice - 1 : 0;
 
-        // Liquidity-Boundary Harvest: take profit cleanly before the 68-83 SOL instant-rug cliff!
         const hitHarvest = cfg.harvestRealSol > 0 && tr.lastRealSol >= cfg.harvestRealSol;
         const hitStop = costNum > 0 && valNum <= costNum * (1 - cfg.stopLossFrac);
-        const effTrailDrop = tr.lastRealSol >= 55 ? cfg.trailDropFrac * 0.65 : cfg.trailDropFrac;
+        const effTrailDrop =
+          tr.lastRealSol >= 68
+            ? cfg.highCurveTrailDrop
+            : tr.lastRealSol >= 58
+              ? cfg.trailDropFrac * 0.65
+              : cfg.trailDropFrac;
         const hitTrail = peakGain >= cfg.trailArmFrac && extDrawdown >= effTrailDrop;
-        const hitVelCollapse = ageHeld >= 30 && rs.rbCount < cfg.exitVelDropBuyers && rs.netSol < -1.0;
         const hitTime = ageHeld >= cfg.maxHoldSlots;
 
-        if (pm.isProbe || pm.closing || hitHarvest || hitStop || hitTrail || hitVelCollapse || hitTime) {
+        if (pm.isProbe || pm.closing || hitHarvest || hitStop || hitTrail || hitTime) {
           pm.closing = true;
           let sellTok = pos.token_amount;
           if (mark) {
             const rq = BigInt(mark.real_quote_reserves);
             const vq = BigInt(mark.virtual_quote_reserves);
             const vt = BigInt(mark.virtual_token_reserves);
-            const maxQ = (rq * 75n) / 100n;
+            const maxQ = (rq * 91n) / 100n;
             if (vq > maxQ && maxQ > 0n) {
               const estQ = (sellTok * vq) / (vt + sellTok);
               if (estQ > maxQ) {
@@ -341,25 +363,25 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
           continue;
         }
 
-        // Pyramid every batch while real crowd velocity stays blazing hot and coin is not dropping
+        // Accumulate every batch within the [minRealSol .. maxAddRealSol] launchpad band
+        const committed = pos.cost_lamports + pendingBuyLamports(mint);
         if (
-          activeMints.has(mint) &&
-          !hasPending(mint, 'buy') &&
-          tr.lastWasBuy &&
+          !pm.isProbe &&
           tr.lastRealSol >= cfg.minRealSol &&
-          tr.lastRealSol <= cfg.maxRealSol &&
+          tr.lastRealSol <= cfg.maxAddRealSol &&
           rs.rbCount >= cfg.pyramidRealBuyers &&
-          rs.netSol > 0 &&
-          extGain >= -0.02 &&
-          pos.cost_lamports < maxPosLamports &&
-          totalCost < maxExpLamports
+          rs.netSol >= cfg.minAddNetSol &&
+          extGain >= cfg.minAddGain &&
+          committed < maxPosLamports &&
+          totalCost < maxExpLamports &&
+          cashLeft > RESERVE_CASH_LAMPORTS + 15_000_000n
         ) {
-          const cap = (state.maxBuyLamports(mint) * 95n) / 100n;
-          const roomPos = maxPosLamports - pos.cost_lamports;
+          const cap = (state.maxBuyLamports(mint) * 96n) / 100n;
+          const roomPos = maxPosLamports - committed;
           const roomExp = maxExpLamports - totalCost;
           let spend = cap < roomPos ? cap : roomPos;
           if (spend > roomExp) spend = roomExp;
-          if (spend > cashLeft - 500_000n) spend = cashLeft - 500_000n;
+          if (spend > cashLeft - RESERVE_CASH_LAMPORTS) spend = cashLeft - RESERVE_CASH_LAMPORTS;
           if (spend >= 15_000_000n) {
             orders.push({
               mint,
@@ -373,27 +395,26 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         }
       }
 
-      // 2. New Entries on blazing organic real-buyer crowd velocity
+      // 2. New Entries in the sweet-spot organic breakout window [minRealSol .. maxEntryRealSol]
       const maxOpen = state.hello.caps.max_open_positions;
       let openCount = state.committedPositionCount();
 
       for (const mint of activeMints) {
         if (orders.length >= maxOrders || openCount >= maxOpen) break;
-        if (totalCost >= maxExpLamports || cashLeft < 20_000_000n) break;
+        if (totalCost >= maxExpLamports || cashLeft < RESERVE_CASH_LAMPORTS + 20_000_000n) break;
         if (openPositions.has(mint) || hasPending(mint)) continue;
 
         const tr = tracks.get(mint);
         if (!tr || tr.complete || slot < tr.coolUntil || tr.entries >= cfg.maxEntriesPerMint || !tr.lastWasBuy) continue;
         const age = slot - tr.createSlot;
         if (age < cfg.minAgeSlots || age > cfg.maxAgeSlots) continue;
-        if (tr.lastRealSol < cfg.minRealSol || tr.lastRealSol > cfg.maxRealSol) continue;
+        if (tr.lastRealSol < cfg.minRealSol || tr.lastRealSol > cfg.maxEntryRealSol) continue;
         if (tr.peakRealSol > 0 && tr.lastRealSol < tr.peakRealSol * cfg.nearPeakRatio) continue;
 
         const nb = tr.buyers.size;
         const realB = tr.realBuyers.size;
         if (cfg.requireDevSold && !tr.devSold) continue;
-        if (tr.sellCount < cfg.minSellCount) continue;
-        if (realB < cfg.minTotalRealBuyers) continue;
+        if (tr.sellCount < cfg.minSellCount || realB < cfg.minTotalRealBuyers) continue;
         if (nb > 0 && realB / nb < cfg.minRealBuyerRatio) continue;
         if (tr.totalSellSol > 0 && tr.totalBuySol / tr.totalSellSol < cfg.minBuySellRatio) continue;
         if (tr.buyCount <= 0 || tr.totalBuySol / tr.buyCount > cfg.maxAvgBuySol) continue;
@@ -406,13 +427,13 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         if (top5 / tr.totalBuySol > cfg.maxTop5BuyerShare) continue;
 
         const rs = recentStats(tr);
-        if (rs.rbCount < cfg.minRecentRealBuyers || rs.netSol < 1.0) continue;
+        if (rs.rbCount < cfg.minRecentRealBuyers || rs.netSol < cfg.minEntryNetSol) continue;
 
-        const cap = (state.maxBuyLamports(mint) * 95n) / 100n;
+        const cap = (state.maxBuyLamports(mint) * 96n) / 100n;
         const roomExp = maxExpLamports - totalCost;
         let spend = cap < roomExp ? cap : roomExp;
         if (spend > maxPosLamports) spend = maxPosLamports;
-        if (spend > cashLeft - 500_000n) spend = cashLeft - 500_000n;
+        if (spend > cashLeft - RESERVE_CASH_LAMPORTS) spend = cashLeft - RESERVE_CASH_LAMPORTS;
         if (spend < 15_000_000n) continue;
 
         tr.isProbe = false;
@@ -428,11 +449,11 @@ export function createCtoLadderBot(cfg: StrategyConfig = DEFAULT_CONFIG): Bot {
         openCount++;
       }
 
-      // 3. Minimal guardrail probes only to reach >= 20 distinct mints (>= 0.01 SOL buy)
+      // 3. Minimal guardrail probes to guarantee >= 20 distinct mints
       const elapsedSlots = slot - firstSlot;
       const frac = Math.min(1, elapsedSlots / 38000);
       const needMoreMints = tradedMints.size < Math.floor(cfg.targetMints * frac);
-      if (needMoreMints && openCount < maxOpen && orders.length < maxOrders && cashLeft > 50_000_000n) {
+      if (needMoreMints && openCount < maxOpen && orders.length < maxOrders && cashLeft > RESERVE_CASH_LAMPORTS + 30_000_000n) {
         const probeLamports = BigInt(Math.floor(cfg.probeSol * LAMPORTS));
         for (const mint of activeMints) {
           if (openCount >= maxOpen || orders.length >= maxOrders) break;
